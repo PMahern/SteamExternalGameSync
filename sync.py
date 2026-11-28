@@ -118,18 +118,50 @@ def _take_remote_snapshot(game_id: str, filter_args: list[str] | None = None) ->
         return None
 
 
-def _take_local_snapshot(game_id: str, game: dict | None = None) -> dict:
-    """Snapshot local save folder."""
-    local  = get_local_save_path(game_id, game)
-    result = {}
+def _local_save_files(local: Path, game: dict | None) -> list[Path] | None:
+    """Files in the local save folder that the game's save_filter selects.
+    Without a filter: every file (plain directory walk, unchanged behavior). With one,
+    rclone does the matching so it agrees exactly with what push/pull transfer, and
+    rclone skips directories the filter can't match instead of walking a whole game
+    install. Returns None if the filtered listing fails."""
     if not local.exists():
-        return result
-    for f in local.rglob("*"):
-        if f.is_file():
+        return []
+    fa = _filter_args(game)
+    if not fa:
+        return [f for f in local.rglob("*") if f.is_file()]
+    try:
+        r = _run([rclone_cmd(), "lsjson", "--recursive", "--files-only", str(local)] + fa,
+                 capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            log_err(f"local filtered listing failed for {local}: {r.stderr.strip()[-200:]}")
+            return None
+        return [local / Path(e["Path"]) for e in json.loads(r.stdout)]
+    except (subprocess.TimeoutExpired, ValueError, KeyError, TypeError) as e:
+        log_err(f"local filtered listing failed for {local}: {e}")
+        return None
+
+
+def _take_local_snapshot(game_id: str, game: dict | None = None) -> dict:
+    """Snapshot local save folder (only files matching the game's save_filter).
+    Entries keep the same format as always -- relative OS path, st_size, st_mtime --
+    so snapshots saved by older versions still compare cleanly."""
+    if game is None:
+        game = find_game(game_id)
+    local = get_local_save_path(game_id, game)
+    files = _local_save_files(local, game)
+    if files is None:
+        # Filtered listing failed: fall back to the full walk rather than report
+        # "no saves" (which would look like every save was deleted).
+        files = _local_save_files(local, None)
+    result = {}
+    for f in files:
+        try:
             stat = f.stat()
-            result[str(f.relative_to(local))] = {
-                "size": stat.st_size, "mod_time": stat.st_mtime
-            }
+        except OSError:
+            continue
+        result[str(f.relative_to(local))] = {
+            "size": stat.st_size, "mod_time": stat.st_mtime
+        }
     return result
 
 
@@ -148,14 +180,33 @@ def _save_snapshot(game_id: str, snapshot: dict):
     _snapshot_path(game_id).write_text(json.dumps(snapshot, indent=2))
 
 
-def _load_local_snapshot(game_id: str) -> dict | None:
+def _load_local_snapshot(game_id: str, game: dict | None = None) -> dict | None:
     p = _local_snapshot_path(game_id)
     if not p.exists():
         return None
     try:
-        return json.loads(p.read_text())
+        snap = json.loads(p.read_text())
     except Exception:
         return None
+    if game is None:
+        game = find_game(game_id)
+    if not snap or not _filter_args(game):
+        return snap
+    # Older versions ignored save_filter locally, so a stored snapshot may list
+    # non-save files (e.g. a whole game install). Drop entries that still exist on
+    # disk but don't match the filter -- they were never synced. Entries whose file
+    # is gone are kept, so a deleted save is still detected as a local change.
+    local = get_local_save_path(game_id, game)
+    files = _local_save_files(local, game)
+    if files is None:
+        return snap
+    matched = {str(f.relative_to(local)) for f in files}
+    stale   = [k for k in snap if k not in matched and (local / k).exists()]
+    for k in stale:
+        del snap[k]
+    if stale:
+        log(f"local snapshot for '{game_id}': ignoring {len(stale)} file(s) outside save_filter")
+    return snap
 
 
 def _save_local_snapshot(game_id: str, game: dict | None = None):
@@ -217,7 +268,7 @@ def get_sync_status(game_id: str, game: dict | None = None) -> str:
         game = find_game(game_id)
 
     last_remote = _load_snapshot(game_id)
-    last_local  = _load_local_snapshot(game_id)
+    last_local  = _load_local_snapshot(game_id, game)
     if last_remote is None or last_local is None:
         return "unknown"
 
@@ -308,13 +359,19 @@ def _backup_local_saves(game_id: str, game: dict | None = None,
     if game is None:
         game = find_game(game_id)
     local = get_local_save_path(game_id, game)
-    if not _take_local_snapshot(game_id, game):
+    snapshot = _take_local_snapshot(game_id, game)
+    if not snapshot:
         return None
     root = BACKUP_ROOT / game_id
     root.mkdir(parents=True, exist_ok=True)
     backup = root / _unique_backup_name({p.name for p in root.iterdir()})
-    shutil.copytree(str(local), str(backup))
-    log(f"Backed up local saves to {backup}")
+    # Copy only the files the snapshot covers (i.e. those matching save_filter),
+    # not the whole folder -- a filtered save_path can be an entire game install.
+    for rel in snapshot:
+        dest = backup / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(local / rel, dest)
+    log(f"Backed up {len(snapshot)} local save file(s) to {backup}")
     if prune:
         _prune_local_backups(game_id)
     return backup
@@ -506,10 +563,10 @@ def restore_save_backup(game_id: str, entry: dict,
         out.append((f"Backup {entry['name']} copied into {local}", True))
 
         # Fresh mtimes so the restore can't lose to newer-looking files anywhere
+        # (only files matching save_filter -- the rest were never part of the restore)
         now = time.time()
-        for f in local.rglob("*"):
-            if f.is_file():
-                os.utime(f, (now, now))
+        for rel in _take_local_snapshot(game_id, game):
+            os.utime(local / rel, (now, now))
 
         ok, msg = _push_transfer(game_id, game, str(local))
         out.append(("Restored saves uploaded to cloud" if ok else f"Upload failed: {msg}", ok))
@@ -561,7 +618,7 @@ def check_for_conflict(game_id: str, game: dict | None = None) -> tuple[str, dic
     if last_snapshot is None:
         return "no_snapshot", current_remote
 
-    last_local = _load_local_snapshot(game_id)
+    last_local = _load_local_snapshot(game_id, game)
     if last_local is not None:
         current_local = _take_local_snapshot(game_id, game)
         remote_changed = (
@@ -635,7 +692,7 @@ def rclone_sync_pull(game_id: str, game: dict | None = None) -> tuple[bool, str]
 
     current_local = _take_local_snapshot(game_id, game)
     last_remote   = _load_snapshot(game_id)
-    last_local    = _load_local_snapshot(game_id)
+    last_local    = _load_local_snapshot(game_id, game)
     if (status == "clean" and last_remote is not None and current_remote is not None
             and current_local
             and not _snapshots_differ(last_remote, current_remote)
@@ -729,7 +786,7 @@ def rclone_sync_push(game_id: str, game: dict | None = None) -> tuple[bool, str]
             log_err(msg)
             return False, "failed"
 
-    last_local    = _load_local_snapshot(game_id)
+    last_local    = _load_local_snapshot(game_id, game)
     current_local = _take_local_snapshot(game_id, game)
     if last_local:
         if not current_local:

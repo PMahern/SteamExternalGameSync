@@ -1053,6 +1053,17 @@ def cmd_update(args):
 
     print()
 
+    # Follow-up steps must run the NEWLY installed code: this process still has
+    # the old modules imported, so calling cmd_update_shortcuts() directly would
+    # regenerate wrappers from the previous version's template.
+    if sys.platform == "win32":
+        _new_cmd = [sys.executable, os.path.join(os.environ.get("LOCALAPPDATA", str(Path.home())),
+                                                 "ExternalGameSync", "externalgamesync.py")]
+    else:
+        _launcher = Path.home() / ".local" / "bin" / "externalgamesync"
+        _new_cmd = ([str(_launcher)] if _launcher.exists() else
+                    [sys.executable, str(Path.home() / ".local" / "share" / "externalgamesync" / "externalgamesync.py")])
+
     # Prompt to update shortcuts
     try:
         answer = input("Update Steam shortcuts for all configured games? [Y/n] ").strip().lower()
@@ -1060,7 +1071,7 @@ def cmd_update(args):
         answer = ""
     if answer in ("", "y", "yes"):
         print()
-        cmd_update_shortcuts([])
+        subprocess.run(_new_cmd + ["update-shortcuts"])
 
     # Prompt to update Decky plugin (only if already installed)
     decky_dest = Path.home() / "homebrew" / "plugins" / "ExternalGameSync"
@@ -1072,7 +1083,7 @@ def cmd_update(args):
             answer = ""
         if answer in ("", "y", "yes"):
             print()
-            cmd_install_decky([])
+            subprocess.run(_new_cmd + ["install-decky"])
 
 
 def main():
